@@ -1,0 +1,194 @@
+        raise RuntimeError(f"Fast print cache is full ({used / 1024 / 1024:.0f} MB used). Free space or choose a larger data drive.")
+    if free < incoming_bytes + reserve:
+        raise RuntimeError(f"Not enough free space on the fast print cache drive. Need at least {(incoming_bytes + reserve) / 1024 / 1024:.0f} MB free.")
+
+
+def _write_cache_pdf(token: str, data: bytes) -> Path:
+    _ensure_cache_capacity(len(data))
+    target = _cache_path_for_token(token)
+    tmp = target.with_suffix(".pdf.part")
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        try:
+            os.fsync(fh.fileno())
+        except Exception:
+            pass
+    os.replace(tmp, target)
+    try:
+        os.chmod(target, 0o600)
+    except Exception:
+        pass
+    return target
+
+
+def _safe_job_cache_path(value: str | None) -> Optional[Path]:
+    if not value:
+        return None
+    try:
+        path = Path(value).resolve()
+        root = CACHE_DIR.resolve()
+        if os.path.commonpath([str(path), str(root)]) != str(root):
+            return None
+        return path
+    except Exception:
+        return None
+
+
+def _read_job_cache(job: sqlite3.Row) -> Optional[bytes]:
+    path = _safe_job_cache_path(job["normalized_pdf_path"] if "normalized_pdf_path" in job.keys() else "")
+    if not path or not path.is_file():
+        return None
+    try:
+        return path.read_bytes()
+    except Exception:
+        return None
+
+
+def _delete_cache_file(path_value: str | None) -> bool:
+    path = _safe_job_cache_path(path_value)
+    if not path:
+        return False
+    try:
+        path.unlink(missing_ok=True)
+        return True
+    except Exception:
+        return False
+
+
+def cleanup_job_cache_if_safe(job_id: int, force: bool = False) -> bool:
+    """Delete a cached document only when it is no longer needed for fast printing.
+
+    Normal path: Drive upload has completed AND printing has reached a terminal state.
+    This preserves instant approval printing even if Drive finishes before the host approves.
+    """
+    with db() as conn:
+        job = conn.execute("SELECT id,normalized_pdf_path,drive_status,status FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job or not job["normalized_pdf_path"]:
+            return False
+        drive_done = job["drive_status"] in {"Uploaded", "Deleted from Drive"}
+        print_done = job["status"] in {"PRINTED", "REJECTED"}
+        if not force and not (drive_done and print_done):
+            return False
+        path_value = job["normalized_pdf_path"]
+    removed = _delete_cache_file(path_value)
+    if removed:
+        with db() as conn:
+            conn.execute("UPDATE jobs SET normalized_pdf_path='', cache_cleared_at=? WHERE id=?", (utcnow(), job_id))
+    return removed
+
+
+def cleanup_stale_cache() -> dict:
+    """Bound local cache growth without touching the permanent Drive copy."""
+    now = time.time()
+    removed = 0
+    reclaimed = 0
+    candidates = []
+    try:
+        for path in CACHE_DIR.glob("*.pdf"):
+            try:
+                st = path.stat()
+                candidates.append((st.st_mtime, st.st_size, path))
+            except Exception:
+                pass
+    except Exception:
+        return {"removed": 0, "bytes": 0}
+
+    # TTL cleanup first. Pending jobs are preserved while recent; stale ones are safe to
+    # remove only when Drive already has the file, so printing can still fall back to Drive.
+    for mtime, size, path in list(candidates):
+        if now - mtime < CACHE_TTL_SECONDS:
+            continue
+        with db() as conn:
+            row = conn.execute("SELECT id,drive_status,status FROM jobs WHERE normalized_pdf_path=?", (str(path),)).fetchone()
+        if row and row["drive_status"] != "Uploaded":
+            continue
+        if _delete_cache_file(str(path)):
+            removed += 1; reclaimed += size
+            if row:
+                with db() as conn:
+                    conn.execute("UPDATE jobs SET normalized_pdf_path='', cache_cleared_at=? WHERE id=?", (utcnow(), row["id"]))
+
+    # Hard cap: remove oldest Drive-backed cache copies first.
+    current = []
+    total = 0
+    for path in CACHE_DIR.glob("*.pdf"):
+        try:
+            st = path.stat(); current.append((st.st_mtime, st.st_size, path)); total += st.st_size
+        except Exception:
+            pass
+    if total > CACHE_HARD_LIMIT_BYTES:
+        for _, size, path in sorted(current):
+            if total <= CACHE_HARD_LIMIT_BYTES:
+                break
+            with db() as conn:
+                row = conn.execute("SELECT id,drive_status,status FROM jobs WHERE normalized_pdf_path=?", (str(path),)).fetchone()
+            if not row or row["drive_status"] != "Uploaded" or row["status"] == "PRINTING":
+                continue
+            if _delete_cache_file(str(path)):
+                total -= size; removed += 1; reclaimed += size
+                with db() as conn:
+                    conn.execute("UPDATE jobs SET normalized_pdf_path='', cache_cleared_at=? WHERE id=?", (utcnow(), row["id"]))
+    return {"removed": removed, "bytes": reclaimed}
+
+
+def _start_background_upload(job_id: int) -> None:
+    try:
+        _DRIVE_UPLOAD_EXECUTOR.submit(upload_job_to_drive, job_id)
+    except Exception:
+        pass
+
+
+def _start_background_print(job_id: int) -> None:
+    try:
+        _PRINT_EXECUTOR.submit(print_job_by_id, job_id)
+    except Exception:
+        pass
+
+
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+
+
+def google_oauth_config() -> dict:
+    cfg = settings()
+    return {
+        "installed": {
+            "client_id": cfg.get("google_oauth_client_id", "").strip(),
+            "project_id": cfg.get("google_oauth_project_id", "").strip(),
+            "client_secret": decrypt_secret(cfg.get("google_oauth_client_secret_enc", "")),
+            "auth_uri": cfg.get("google_oauth_auth_uri", "https://accounts.google.com/o/oauth2/auth"),
+            "token_uri": cfg.get("google_oauth_token_uri", "https://oauth2.googleapis.com/token"),
+            "redirect_uris": [f"http://127.0.0.1:{os.getenv('APP_PORT','8765')}/admin/drive/oauth/callback"],
+        }
+    }
+
+
+def google_oauth_ready() -> bool:
+    c = google_oauth_config()["installed"]
+    return bool(c.get("client_id") and c.get("client_secret"))
+
+
+def google_oauth_connected() -> bool:
+    return bool(decrypt_secret(settings().get("google_oauth_refresh_token_enc", "")))
+
+
+def drive_service():
+    cfg = settings()
+    client = google_oauth_config()["installed"]
+    refresh_token = decrypt_secret(cfg.get("google_oauth_refresh_token_enc", ""))
+    access_token = decrypt_secret(cfg.get("google_oauth_access_token_enc", ""))
+    if not client.get("client_id") or not client.get("client_secret"):
+        raise RuntimeError("Google OAuth client is not configured. Load the Desktop OAuth JSON in Admin > Printer & Drive.")
+    if not refresh_token:
+        raise RuntimeError("Google Drive is not connected. Click Connect Google Drive on the host PC.")
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request as GoogleAuthRequest
+    from googleapiclient.discovery import build
+    expiry = None
+    raw_expiry = cfg.get("google_oauth_token_expiry", "").strip()
+    if raw_expiry:
+        try:
+            expiry = datetime.fromisoformat(raw_expiry.replace("Z", "+00:00"))
+            if expiry.tzinfo is not None:
+                expiry = expiry.astimezone(timezone.utc).replace(tzinfo=None)
+        except Exception:
