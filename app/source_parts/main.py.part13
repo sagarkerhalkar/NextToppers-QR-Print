@@ -1,0 +1,228 @@
+        encoded = hash_password(password)
+        with db() as conn:
+            conn.execute("INSERT INTO users(username,display_name,role,password_hash,active,created_at,updated_at) VALUES(?,?,?,?,1,?,?)", (username, display_name.strip() or username, role, encoded, utcnow(), utcnow()))
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Username already exists")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return RedirectResponse("/admin/users", status_code=303)
+
+
+@app.post("/admin/users/{user_id}/reset")
+def users_reset(request: Request, user_id: int, new_password: str = Form(...)):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    try: encoded = hash_password(new_password)
+    except ValueError as e: raise HTTPException(400, str(e))
+    with db() as conn:
+        conn.execute("UPDATE users SET password_hash=?, updated_at=? WHERE id=?", (encoded, utcnow(), user_id))
+    return RedirectResponse("/admin/users?reset=1", status_code=303)
+
+
+@app.post("/admin/users/{user_id}/toggle")
+def users_toggle(request: Request, user_id: int):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    me = current_user(request)
+    if me and me["id"] == user_id:
+        raise HTTPException(400, "You cannot disable your own account")
+    with db() as conn:
+        conn.execute("UPDATE users SET active=CASE active WHEN 1 THEN 0 ELSE 1 END, updated_at=? WHERE id=?", (utcnow(), user_id))
+    return RedirectResponse("/admin/users", status_code=303)
+
+
+@app.get("/admin/password", response_class=HTMLResponse)
+def password_page(request: Request):
+    guard = guard_user(request)
+    if guard: return guard
+    return render("change_password.html", request=request, error=None, success=None)
+
+
+@app.post("/admin/password", response_class=HTMLResponse)
+def password_change(request: Request, current_password: str = Form(...), new_password: str = Form(...)):
+    guard = guard_user(request)
+    if guard: return guard
+    user = current_user(request)
+    if not verify_password(current_password, user["password_hash"]):
+        return render("change_password.html", request=request, error="Current password is incorrect", success=None)
+    try: encoded = hash_password(new_password)
+    except ValueError as e: return render("change_password.html", request=request, error=str(e), success=None)
+    with db() as conn:
+        conn.execute("UPDATE users SET password_hash=?,updated_at=? WHERE id=?", (encoded, utcnow(), user["id"]))
+    return render("change_password.html", request=request, error=None, success="Password changed successfully")
+
+
+@app.get("/admin/payment", response_class=HTMLResponse)
+def payment_settings_get(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    cfg = settings()
+    return render("payment.html", request=request, secret_configured=bool(decrypt_secret(cfg.get("razorpay_key_secret_enc", ""))), webhook_configured=bool(decrypt_secret(cfg.get("razorpay_webhook_secret_enc", ""))), lan_url=auto_lan_url(request))
+
+
+@app.post("/admin/payment")
+def payment_settings_post(request: Request, payment_enabled: Optional[str] = Form(None), approval_mode: str = Form("approval_only"), razorpay_key_id: str = Form(""), razorpay_key_secret: str = Form(""), razorpay_webhook_secret: str = Form(""), upi_qr_enabled: Optional[str] = Form(None), upi_display_name: str = Form(""), upi_note: str = Form("")):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    if approval_mode not in {"approval_only","payment_or_approval"}: raise HTTPException(400)
+    updates = {
+        "payment_enabled": "1" if payment_enabled else "0",
+        "approval_mode": approval_mode,
+        "payment_gateway": "razorpay",
+        "razorpay_key_id": razorpay_key_id.strip(),
+        "upi_qr_enabled": "1" if upi_qr_enabled else "0",
+        "upi_display_name": upi_display_name.strip()[:100],
+        "upi_note": (upi_note.strip() or DEFAULTS["upi_note"])[:300],
+    }
+    if razorpay_key_secret.strip(): updates["razorpay_key_secret_enc"] = encrypt_secret(razorpay_key_secret.strip())
+    if razorpay_webhook_secret.strip(): updates["razorpay_webhook_secret_enc"] = encrypt_secret(razorpay_webhook_secret.strip())
+    save_settings(updates)
+    return RedirectResponse("/admin/payment?saved=1", status_code=303)
+
+
+@app.post("/admin/payment/upi-qr")
+async def admin_payment_upi_qr(request: Request, qr_image: UploadFile = File(...)):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    raw = await qr_image.read(2 * 1024 * 1024 + 1)
+    await qr_image.close()
+    if len(raw) > 2 * 1024 * 1024:
+        raise HTTPException(413, "Payment QR image maximum size is 2 MB")
+    try:
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        img.thumbnail((1400, 1400))
+        out = io.BytesIO(); img.save(out, "PNG", optimize=True)
+        save_settings({"upi_qr_b64": base64.b64encode(out.getvalue()).decode(), "upi_qr_enabled": "1"})
+    except Exception:
+        raise HTTPException(400, "Upload a valid JPG or PNG payment QR image")
+    return RedirectResponse("/admin/payment?qr_uploaded=1", status_code=303)
+
+
+@app.post("/admin/payment/upi-qr/delete")
+def admin_payment_upi_qr_delete(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    save_settings({"upi_qr_b64": "", "upi_qr_enabled": "0"})
+    return RedirectResponse("/admin/payment?qr_deleted=1", status_code=303)
+
+
+@app.get("/payment/upi-qr.png")
+def payment_upi_qr_image():
+    raw = settings().get("upi_qr_b64", "")
+    if not raw:
+        raise HTTPException(404)
+    try:
+        return Response(base64.b64decode(raw), media_type="image/png", headers={"Cache-Control": "no-store"})
+    except Exception:
+        raise HTTPException(404)
+
+
+@app.post("/payment/{token}/manual-qr/claim")
+def manual_qr_claim(token: str):
+    cfg = settings()
+    if cfg.get("upi_qr_enabled") != "1" or not cfg.get("upi_qr_b64"):
+        raise HTTPException(404, "Manual payment QR is not enabled")
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE token=?", (token,)).fetchone()
+        if not job: raise HTTPException(404)
+        if job["status"] in {"PRINTED", "REJECTED"}: raise HTTPException(409, "Job is already closed")
+        conn.execute("UPDATE jobs SET payment_status='UPI QR: customer says paid - HOST VERIFY REQUIRED', error=NULL WHERE id=?", (job["id"],))
+    return RedirectResponse(f"/status/{token}", status_code=303)
+
+
+@app.post("/payment/{token}/razorpay/order")
+def create_payment_order(token: str):
+    if not customer_payment_available(): raise HTTPException(503, "Payment gateway is disabled, not configured, or customer mode is Approval Only")
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE token=?", (token,)).fetchone()
+    if not job: raise HTTPException(404)
+    if job["status"] == "PRINTED": raise HTTPException(409, "Job already printed")
+    if job["payment_status"] == "Paid": raise HTTPException(409, "Already paid")
+    try:
+        order = razorpay_create_order(job)
+    except Exception as e:
+        raise HTTPException(502, str(e))
+    with db() as conn:
+        conn.execute("UPDATE jobs SET payment_gateway='razorpay',payment_order_id=?,payment_status='Payment pending' WHERE id=?", (order["id"], job["id"]))
+    key_id, _ = razorpay_config()
+    return {"key_id": key_id, "order_id": order["id"], "amount": order["amount"], "currency": "INR", "name": settings().get("shop_name"), "description": f"Print job #{job['id']} on {job['printer_name']}"}
+
+
+@app.post("/payment/{token}/razorpay/verify")
+async def verify_payment(token: str, request: Request, background_tasks: BackgroundTasks):
+    body = await request.json()
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE token=?", (token,)).fetchone()
+    if not job: raise HTTPException(404)
+    order_id = job["payment_order_id"] or ""
+    payment_id = str(body.get("razorpay_payment_id", ""))
+    signature = str(body.get("razorpay_signature", ""))
+    if not order_id or not payment_id or not signature or body.get("razorpay_order_id") != order_id:
+        raise HTTPException(400, "Invalid payment response")
+    if not verify_razorpay_signature(order_id, payment_id, signature):
+        raise HTTPException(400, "Payment signature verification failed")
+    captured, capture_message = razorpay_confirm_captured(job, payment_id)
+    if not captured:
+        with db() as conn:
+            conn.execute("UPDATE jobs SET payment_status='Payment verification pending',payment_id=?,payment_signature=?,error=? WHERE id=?", (payment_id, signature, capture_message, job["id"]))
+        raise HTTPException(409, capture_message)
+    with db() as conn:
+        conn.execute("UPDATE jobs SET payment_status='Paid - captured',payment_id=?,payment_signature=?,approved_at=?,error=NULL WHERE id=?", (payment_id, signature, utcnow(), job["id"]))
+    _start_background_print(job["id"])
+    return {"ok": True, "status": "PAID_PRINTING"}
+
+
+@app.post("/payment/razorpay/webhook")
+async def razorpay_webhook(request: Request, background_tasks: BackgroundTasks):
+    cfg = settings(); secret = decrypt_secret(cfg.get("razorpay_webhook_secret_enc", ""))
+    if not secret: raise HTTPException(404)
+    raw = await request.body(); sig = request.headers.get("X-Razorpay-Signature", "")
+    expected = hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, sig): raise HTTPException(400, "Invalid webhook signature")
+    payload = json.loads(raw.decode("utf-8"))
+    if payload.get("event") == "payment.captured":
+        entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
+        order_id, payment_id = entity.get("order_id"), entity.get("id")
+        if order_id and payment_id:
+            with db() as conn:
+                job = conn.execute("SELECT * FROM jobs WHERE payment_order_id=?", (order_id,)).fetchone()
+                if job and job["status"] != "PRINTED":
+                    conn.execute("UPDATE jobs SET payment_status='Paid',payment_id=?,approved_at=? WHERE id=?", (payment_id, utcnow(), job["id"]))
+                    _start_background_print(job["id"])
+    return {"ok": True}
+
+
+@app.get("/api/job/{token}")
+def api_job(token: str):
+    with db() as conn:
+        job = conn.execute("SELECT token,status,error,amount,payment_status,printer_name,drive_status,submitted_at,printed_at,normalized_pdf_path FROM jobs WHERE token=?", (token,)).fetchone()
+    if not job: raise HTTPException(404)
+    payload = dict(job)
+    payload["cache_ready"] = bool(_safe_job_cache_path(payload.pop("normalized_pdf_path", "")) and _safe_job_cache_path(job["normalized_pdf_path"]).is_file())
+    return payload
+
+
+@app.get("/api/printers")
+def api_printers(request: Request, refresh: int = 0):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    printers = list_printers(force=bool(refresh))
+    return {"ok": True, "printers": printers, "selected": settings().get("default_printer", "")}
+
+
+@app.get("/api/admin/drive/status")
+def api_admin_drive_status(request: Request, refresh: int = 1):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    return drive_status(force=bool(refresh))
+
+
+@app.get("/health")
+def health():
+    ds = drive_quick_status()
+    try:
+        cache_files = list(CACHE_DIR.glob("*.pdf"))
+        cache_bytes = sum(p.stat().st_size for p in cache_files if p.is_file())
+    except Exception:
+        cache_files, cache_bytes = [], 0
+    return {"ok": True, "version": APP_VERSION, "print_backend": os.getenv("PRINT_BACKEND", "sumatra"), "print_engine": str(sumatra_path() or "missing"), "document_converter": str(_libreoffice_path() or "missing"), "printers": list_printers(), "admin_selected_printer": settings().get("default_printer", ""), "drive_ok": ds["ok"], "drive_message": ds["message"], "payment_enabled": razorpay_available(), "manual_payment_qr_enabled": settings().get("upi_qr_enabled") == "1", "lan_url": auto_lan_url(), "fast_cache": True, "cache_dir": str(CACHE_DIR), "cache_files": len(cache_files), "cache_mb": round(cache_bytes / 1024 / 1024, 2)}
