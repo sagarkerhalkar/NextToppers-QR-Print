@@ -1,0 +1,1 @@
+Source parts in this directory are concatenated in numeric order by app/main.py. They are split only for GitHub transport size limits. The downloadable V2.2 ZIP contains the normal unsplit source.
