@@ -1,4 +1,4 @@
 NextToppers QR Print
-Version: 1.5.0
-Build: global-ui-ci
-Date: 2026-08-20
+Version 2.2.0
+Build fast-lan-cache-backup-safe
+Date 2026-08-26
