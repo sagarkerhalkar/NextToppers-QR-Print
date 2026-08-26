@@ -1,0 +1,10 @@
+NextToppers QR Print
+Version 2.2.0
+Build fast-cache-safe-upgrade
+Date 2026-08-26
+
+Local regression: 17/17 tests passed.
+Supported active branches:
+- main = current update documentation/default
+- last-working-v2.1 = rollback reference
+- new-update-v2.2 = V2.2 update branch
