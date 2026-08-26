@@ -1,0 +1,214 @@
+    cleaned = "".join(c if c.isalnum() or c in "-_" else "_" for c in stem)[:80]
+    return f"{cleaned or 'document'}{ext}"
+
+
+def _libreoffice_path() -> Optional[Path]:
+    candidates = [
+        os.getenv("LIBREOFFICE_PATH", ""),
+        r"C:\Program Files\LibreOffice\program\soffice.exe",
+        r"C:\Program Files (x86)\LibreOffice\program\soffice.exe",
+    ]
+    which = shutil.which("soffice") or shutil.which("libreoffice")
+    if which:
+        candidates.append(which)
+    for raw in candidates:
+        if raw and Path(raw).exists():
+            return Path(raw)
+    return None
+
+
+def _image_bytes_to_pdf(data: bytes) -> bytes:
+    try:
+        src = Image.open(io.BytesIO(data))
+    except Exception as e:
+        raise ValueError("This image format could not be opened") from e
+    pages = []
+    try:
+        for frame in ImageSequence.Iterator(src):
+            # Flatten transparency onto white so PNG/GIF/HEIC/WebP print predictably.
+            rgba = frame.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, "white")
+            bg.paste(rgba, mask=rgba.getchannel("A"))
+            pages.append(bg)
+    finally:
+        try:
+            src.close()
+        except Exception:
+            pass
+    if not pages:
+        raise ValueError("Image has no printable frame")
+    out = io.BytesIO()
+    pages[0].save(out, "PDF", resolution=150.0, save_all=True, append_images=pages[1:])
+    return out.getvalue()
+
+
+def _convert_office_with_libreoffice(data: bytes, ext: str) -> bytes:
+    exe = _libreoffice_path()
+    if not exe:
+        raise RuntimeError("Office conversion engine is not installed")
+    with tempfile.TemporaryDirectory(prefix="ntprint-convert-", dir=str(CACHE_DIR)) as td:
+        work = Path(td)
+        src = work / ("source" + ext)
+        outdir = work / "out"
+        profile = work / "lo-profile"
+        outdir.mkdir(); profile.mkdir()
+        src.write_bytes(data)
+        cmd = [
+            str(exe), "--headless", "--nologo", "--nodefault", "--nolockcheck",
+            "--norestore", "--nofirststartwizard",
+            f"-env:UserInstallation={profile.as_uri()}",
+            "--convert-to", "pdf", "--outdir", str(outdir), str(src),
+        ]
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        outputs = sorted(outdir.glob("*.pdf"))
+        if cp.returncode != 0 or not outputs:
+            detail = (cp.stderr or cp.stdout or "conversion failed").strip().replace("\n", " ")[:240]
+            raise RuntimeError(f"Could not convert this Office file to PDF: {detail}")
+        pdf = outputs[0].read_bytes()
+        if not pdf.startswith(b"%PDF"):
+            raise RuntimeError("Office conversion did not create a valid PDF")
+        return pdf
+
+
+def normalize_bytes_to_pdf(data: bytes, ext: str) -> bytes:
+    ext = (ext or "").lower()
+    if ext == ".pdf":
+        reader = PdfReader(io.BytesIO(data))
+        if len(reader.pages) < 1:
+            raise ValueError("PDF has no printable pages")
+        return data
+    if ext in IMAGE_EXT:
+        return _image_bytes_to_pdf(data)
+    if ext in OFFICE_EXT:
+        return _convert_office_with_libreoffice(data, ext)
+    raise ValueError("Unsupported document format")
+
+
+def pdf_page_count_bytes(data: bytes) -> int:
+    return len(PdfReader(io.BytesIO(data)).pages)
+
+
+def page_numbers(spec: str, total: int) -> list[int]:
+    spec = (spec or "").strip()
+    if not spec:
+        return list(range(1, total + 1))
+    pages: set[int] = set()
+    try:
+        for part in spec.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                a, b = part.split("-", 1)
+                a, b = int(a), int(b)
+                if a < 1 or b < a or b > total:
+                    raise ValueError
+                pages.update(range(a, b + 1))
+            else:
+                p = int(part)
+                if p < 1 or p > total:
+                    raise ValueError
+                pages.add(p)
+    except Exception:
+        raise ValueError(f"Invalid page range. Document has {total} pages.")
+    if not pages:
+        raise ValueError("Invalid page range")
+    return sorted(pages)
+
+
+def prepare_print_pdf_bytes(source: bytes, page_range: str, orientation: str) -> bytes:
+    reader = PdfReader(io.BytesIO(source))
+    nums = page_numbers(page_range, len(reader.pages))
+    writer = PdfWriter()
+    for n in nums:
+        page = reader.pages[n - 1]
+        if orientation in {"portrait", "landscape"}:
+            w, h = float(page.mediabox.width), float(page.mediabox.height)
+            is_landscape = w > h
+            if (orientation == "landscape" and not is_landscape) or (orientation == "portrait" and is_landscape):
+                page.rotate(90)
+        writer.add_page(page)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def calculate_amount(requested_pages: int, copies: int, color_mode: str, paper_size: str) -> float:
+    cfg = settings()
+    key = f"{'color' if color_mode == 'color' else 'bw'}_{paper_size.lower()}_rate"
+    return round(requested_pages * copies * float(cfg.get(key, "0") or 0), 2)
+
+
+def list_printers(force: bool = False) -> list[str]:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = list(_PRINTER_CACHE["value"])
+        if not force and _PRINTER_CACHE["at"] and now - _PRINTER_CACHE["at"] < PRINTER_CACHE_TTL:
+            return cached
+    if platform.system() != "Windows":
+        value: list[str] = []
+    else:
+        ps = "Get-Printer | Sort-Object Name | Select-Object -ExpandProperty Name"
+        try:
+            cp = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True, timeout=8)
+            value = [x.strip() for x in cp.stdout.splitlines() if x.strip()]
+        except Exception:
+            value = cached
+    with _CACHE_LOCK:
+        _PRINTER_CACHE.update(value=value, at=now)
+    return list(value)
+
+
+def printer_quick_status() -> dict:
+    cfg = settings()
+    selected = cfg.get("default_printer", "").strip()
+    return {
+        "configured": bool(selected),
+        "printer": selected,
+        "message": f"Admin printer: {selected}" if selected else "Administrator has not selected a printer yet.",
+    }
+
+
+def sumatra_path() -> Optional[Path]:
+    candidates = [
+        os.getenv("SUMATRA_PATH", ""),
+        r"C:\Program Files\SumatraPDF\SumatraPDF.exe",
+        r"C:\Program Files (x86)\SumatraPDF\SumatraPDF.exe",
+        str(Path.home() / "AppData/Local/SumatraPDF/SumatraPDF.exe"),
+    ]
+    for raw in candidates:
+        if raw and Path(raw).exists():
+            return Path(raw)
+    return None
+
+
+def _cache_path_for_token(token: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]", "", token)[:64]
+    if not safe:
+        raise ValueError("Invalid cache token")
+    return CACHE_DIR / f"{safe}.pdf"
+
+
+def _cache_usage_bytes() -> int:
+    total = 0
+    try:
+        for path in CACHE_DIR.glob("*.pdf"):
+            try:
+                if path.is_file():
+                    total += path.stat().st_size
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return total
+
+
+def _ensure_cache_capacity(incoming_bytes: int) -> None:
+    cleanup_stale_cache()
+    used = _cache_usage_bytes()
+    try:
+        free = shutil.disk_usage(CACHE_DIR).free
+    except Exception:
+        free = CACHE_HARD_LIMIT_BYTES
+    reserve = 256 * 1024 * 1024
+    if used + incoming_bytes > CACHE_HARD_LIMIT_BYTES:
