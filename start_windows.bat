@@ -3,7 +3,7 @@ setlocal
 cd /d "%~dp0"
 title NextToppers QR Print V2.2.0 - FAST LAN CACHE
 
-echo [1/5] Preparing Python environment...
+echo [1/6] Preparing Python environment...
 if not exist .venv\Scripts\python.exe (
   py -3 -m venv .venv 2>nul || python -m venv .venv
   if errorlevel 1 goto :fail
@@ -14,11 +14,11 @@ rem Install dependencies once per release, but also self-heal if a required pack
 python -c "import fastapi,uvicorn,jinja2,pypdf,PIL,qrcode,googleapiclient,google_auth_oauthlib,itsdangerous,requests,cryptography,reportlab,tzdata,pillow_heif" >nul 2>&1
 if errorlevel 1 goto :install_deps
 if not exist .venv\deps_v2200.ok goto :install_deps
-echo [2/5] Dependencies ready - verified.
+echo [2/6] Dependencies ready - verified.
 goto :deps_ready
 
 :install_deps
-echo [2/5] Installing/updating app dependencies...
+echo [2/6] Installing/updating app dependencies...
 python -m pip install --disable-pip-version-check -r requirements.txt
 if errorlevel 1 goto :fail
 type nul > .venv\deps_v2200.ok
@@ -37,7 +37,7 @@ set "PRINT_BACKEND=sumatra"
 if "%ADMIN_USERNAME%"=="" set "ADMIN_USERNAME=admin"
 if "%ADMIN_PASSWORD%"=="" set "ADMIN_PASSWORD=ChangeMe123!"
 
-echo [3/5] Detecting local-network address...
+echo [3/6] Detecting local-network address...
 for /f "usebackq delims=" %%I in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0detect_lan_ip.ps1"`) do set "LAN_IP=%%I"
 if not defined LAN_IP (echo ERROR: No usable LAN IPv4 detected.& pause & exit /b 2)
 set "PUBLIC_BASE_URL=http://%LAN_IP%:%APP_PORT%"
