@@ -1,0 +1,317 @@
+            conn.execute("UPDATE jobs SET status='PRINTED', printed_at=?, error=? WHERE id=?", (utcnow(), message, job_id))
+        else:
+            conn.execute("UPDATE jobs SET status='FAILED', error=? WHERE id=?", (message, job_id))
+    if ok:
+        cleanup_job_cache_if_safe(job_id)
+    return ok, message
+
+
+def test_print(printer: str) -> tuple[bool, str]:
+    img = Image.new("RGB", (1240, 1754), "white")
+    draw = ImageDraw.Draw(img)
+    text = f"NextToppers QR Print\n\nTEST PAGE\n\nPrinter: {printer}\nTime: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n\nIf you can read this page, real printing is working."
+    draw.multiline_text((100, 150), text, fill="black", spacing=24)
+    out = io.BytesIO()
+    img.save(out, "PDF", resolution=150.0)
+    return _run_sumatra(out.getvalue(), printer, "bw", "A4", "simplex", 1)
+
+
+def cfg_staff_auto_print() -> bool:
+    return settings().get("staff_auto_print", "0") == "1"
+
+
+def staff_access_token() -> str:
+    token = settings().get("staff_access_token", "").strip()
+    if token:
+        return token
+    token = secrets.token_urlsafe(24)
+    save_settings({"staff_access_token": token})
+    return token
+
+
+def staff_print_url(request: Optional[Request] = None) -> str:
+    # Permanent commercial requirement: Staff QR/link never rotates.
+    return auto_lan_url(request) + "/staff"
+
+
+def valid_staff_access(token: str) -> bool:
+    return token == "fixed-staff-route"
+
+
+def razorpay_config() -> tuple[str, str]:
+    cfg = settings()
+    return cfg.get("razorpay_key_id", "").strip(), decrypt_secret(cfg.get("razorpay_key_secret_enc", ""))
+
+
+def razorpay_available() -> bool:
+    cfg = settings()
+    kid, sec = razorpay_config()
+    return cfg.get("payment_enabled") == "1" and cfg.get("payment_gateway") == "razorpay" and bool(kid and sec)
+
+
+def customer_payment_available() -> bool:
+    return razorpay_available() and settings().get("approval_mode") == "payment_or_approval"
+
+
+def razorpay_create_order(job: sqlite3.Row) -> dict:
+    key_id, key_secret = razorpay_config()
+    if not key_id or not key_secret:
+        raise RuntimeError("Razorpay API keys are not configured")
+    if key_id.startswith("rzp_live_") and not auto_lan_url().startswith("https://"):
+        raise RuntimeError("Razorpay Live Mode requires HTTPS. Use Test keys on LAN HTTP, or configure a trusted HTTPS URL for live payments.")
+    amount_paise = max(100, int(round(float(job["amount"]) * 100)))
+    resp = requests.post(
+        "https://api.razorpay.com/v1/orders",
+        auth=(key_id, key_secret), timeout=20,
+        headers={"Content-Type": "application/json"},
+        json={"amount": amount_paise, "currency": "INR", "receipt": f"print_{job['id']}_{job['token'][:8]}", "notes": {"print_job_id": str(job["id"]), "printer": job["printer_name"]}},
+    )
+    if not resp.ok:
+        raise RuntimeError(f"Razorpay order error {resp.status_code}: {resp.text[:240]}")
+    return resp.json()
+
+
+def verify_razorpay_signature(order_id: str, payment_id: str, received_sig: str) -> bool:
+    _, secret = razorpay_config()
+    expected = hmac.new(secret.encode(), f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, received_sig)
+
+
+def razorpay_confirm_captured(job: sqlite3.Row, payment_id: str) -> tuple[bool, str]:
+    """Server-to-server confirmation. A browser success callback alone never releases printing."""
+    key_id, key_secret = razorpay_config()
+    if not key_id or not key_secret:
+        return False, "Razorpay keys are not configured"
+    try:
+        r = requests.get(f"https://api.razorpay.com/v1/payments/{payment_id}", auth=(key_id, key_secret), timeout=20)
+        if not r.ok:
+            return False, f"Could not verify payment with Razorpay ({r.status_code})"
+        entity = r.json()
+        if entity.get("order_id") != job["payment_order_id"]:
+            return False, "Razorpay order mismatch"
+        expected = max(100, int(round(float(job["amount"]) * 100)))
+        if int(entity.get("amount") or 0) != expected:
+            return False, "Razorpay amount mismatch"
+        status = str(entity.get("status") or "")
+        if status == "authorized":
+            cap = requests.post(
+                f"https://api.razorpay.com/v1/payments/{payment_id}/capture",
+                auth=(key_id, key_secret), timeout=20,
+                headers={"Content-Type": "application/json"},
+                json={"amount": expected, "currency": "INR"},
+            )
+            if not cap.ok:
+                return False, f"Payment authorised but capture failed ({cap.status_code})"
+            entity = cap.json(); status = str(entity.get("status") or "")
+        if status != "captured":
+            return False, f"Payment is {status or 'not captured'}; printing is held"
+        return True, "Payment captured and verified"
+    except Exception as e:
+        return False, f"Razorpay verification error: {str(e)[:220]}"
+
+
+def process_paid_job(job_id: int) -> None:
+    print_job_by_id(job_id)
+
+
+def _optimized_brand_image(raw: bytes, kind: str) -> tuple[str, str]:
+    if len(raw) > 6 * 1024 * 1024:
+        raise ValueError("Brand image must be 6 MB or smaller")
+    with Image.open(io.BytesIO(raw)) as img:
+        img.load()
+        if kind == "logo":
+            img = img.convert("RGBA")
+            img.thumbnail((640, 640), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            img.save(out, format="PNG", optimize=True)
+            return base64.b64encode(out.getvalue()).decode(), "image/png"
+        img = img.convert("RGB")
+        img.thumbnail((1920, 1080), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, format="JPEG", quality=86, optimize=True, progressive=True)
+        return base64.b64encode(out.getvalue()).decode(), "image/jpeg"
+
+
+init_db()
+
+
+def _recover_background_work() -> None:
+    cleanup_stale_cache()
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id,normalized_pdf_path,drive_status FROM jobs WHERE drive_file_id IS NULL AND drive_status IN ('Queued','Uploading','Failed','Retry 1/4','Retry 2/4','Retry 3/4') ORDER BY id ASC LIMIT 100"
+        ).fetchall()
+    for row in rows:
+        path = _safe_job_cache_path(row["normalized_pdf_path"])
+        if path and path.exists():
+            _start_background_upload(row["id"])
+
+
+@app.on_event("startup")
+def _startup_fast_cache_recovery() -> None:
+    threading.Thread(target=_recover_background_work, name="nt-cache-recovery", daemon=True).start()
+
+
+@app.get("/", response_class=HTMLResponse)
+def scan_page(request: Request):
+    pstat = printer_quick_status()
+    return render(
+        "scan.html",
+        request=request,
+        public_view=True,
+        drive=drive_quick_status(),
+        payment_available=customer_payment_available(),
+        printer_ready=pstat["configured"],
+        printer_status=pstat,
+    )
+
+
+@app.post("/api/quote")
+async def quote_document(document: UploadFile = File(...)):
+    cfg = settings()
+    max_mb = int(cfg.get("max_upload_mb", "50"))
+    original = safe_filename(document.filename or "document.pdf")
+    ext = Path(original).suffix.lower()
+    if ext not in ALLOWED_EXT:
+        raise HTTPException(400, f"Supported formats: {SUPPORTED_FORMATS_LABEL}")
+    data = await document.read(max_mb * 1024 * 1024 + 1)
+    await document.close()
+    if len(data) > max_mb * 1024 * 1024:
+        raise HTTPException(413, f"Maximum upload size is {max_mb} MB")
+    try:
+        pdf_data = normalize_bytes_to_pdf(data, ext)
+        total_pages = pdf_page_count_bytes(pdf_data)
+    except Exception:
+        raise HTTPException(400, "Could not read or convert this file. For Word/Excel/PowerPoint, make sure LibreOffice conversion support is installed on the host PC.")
+    return {"ok": True, "pages": total_pages, "filename": original}
+
+
+@app.get("/staff", response_class=HTMLResponse)
+def staff_scan_page(request: Request):
+    enabled = cfg_staff_auto_print()
+    pstat = printer_quick_status()
+    return render(
+        "staff_scan.html",
+        request=request,
+        public_view=True,
+        drive=drive_quick_status(),
+        printer_ready=pstat["configured"],
+        printer_status=pstat,
+        access_token="fixed-staff-route",
+        staff_enabled=enabled,
+    )
+
+
+@app.get("/s/{access_token}")
+def staff_scan_old_short_link(access_token: str):
+    return RedirectResponse("/staff", status_code=307)
+
+
+@app.get("/staff/{access_token}")
+def staff_scan_legacy(access_token: str):
+    return RedirectResponse("/staff", status_code=307)
+
+
+@app.post("/submit")
+async def submit_job(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    document: UploadFile = File(...),
+    copies: int = Form(1),
+    color_mode: str = Form("bw"),
+    paper_size: str = Form("A4"),
+    duplex: str = Form("simplex"),
+    orientation: str = Form("auto"),
+    page_range: str = Form(""),
+    staff_name: str = Form(""),
+    customer_name: str = Form(""),
+    staff_access_key: str = Form(""),
+):
+    cfg = settings()
+    is_staff = bool(staff_access_key)
+    if is_staff:
+        if cfg.get("staff_auto_print", "0") != "1" or not valid_staff_access(staff_access_key):
+            raise HTTPException(403, "Invalid or disabled internal staff print link")
+        staff_name = staff_name.strip()[:100]
+        if not staff_name:
+            raise HTTPException(400, "Staff name is required")
+        job_type = "staff"
+        customer_name = ""
+    else:
+        staff_name = ""
+        job_type = "normal"
+        customer_name = customer_name.strip()[:100]
+        if cfg.get("customer_name_required", "0") == "1" and not customer_name:
+            raise HTTPException(400, "Your name is required before printing")
+        if cfg.get("customer_name_required", "0") != "1":
+            customer_name = ""
+    staff_id = ""
+    max_mb, max_copies = int(cfg.get("max_upload_mb", "50")), int(cfg.get("max_copies", "20"))
+    if copies < 1 or copies > max_copies:
+        raise HTTPException(400, f"Copies must be 1-{max_copies}")
+    if color_mode not in {"bw", "color"} or paper_size not in {"A4", "A3"} or duplex not in {"simplex", "duplex"} or orientation not in {"auto", "portrait", "landscape"}:
+        raise HTTPException(400, "Invalid print options")
+    printer_name = cfg.get("default_printer", "").strip()
+    if not printer_name:
+        raise HTTPException(503, "Administrator has not selected the printer yet")
+    if cfg.get("drive_required", "1") == "1":
+        folder_id = cfg.get("drive_folder_id", "").strip()
+        if not google_oauth_ready() or not google_oauth_connected() or not folder_id:
+            raise HTTPException(503, "Google Drive is not configured. Connect Drive in Admin first.")
+
+    original = safe_filename(document.filename or "document.pdf")
+    ext = Path(original).suffix.lower()
+    if ext not in ALLOWED_EXT:
+        raise HTTPException(400, f"Supported formats: {SUPPORTED_FORMATS_LABEL}")
+    data = await document.read(max_mb * 1024 * 1024 + 1)
+    await document.close()
+    if len(data) > max_mb * 1024 * 1024:
+        raise HTTPException(413, f"Maximum upload size is {max_mb} MB")
+    token = uuid.uuid4().hex[:20]
+    cache_path: Optional[Path] = None
+    try:
+        pdf_data = normalize_bytes_to_pdf(data, ext)
+        data = b""
+        total_pages = pdf_page_count_bytes(pdf_data)
+        requested = len(page_numbers(page_range, total_pages))
+        amount = calculate_amount(requested, copies, color_mode, paper_size)
+        cache_path = _write_cache_pdf(token, pdf_data)
+        pdf_data = b""
+        drive_name = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}_{Path(original).stem}.pdf"
+    except Exception as e:
+        if cache_path:
+            _delete_cache_file(str(cache_path))
+        raise HTTPException(503, f"Document was NOT accepted: local preparation failed: {str(e)[:260]}")
+
+    now = utcnow()
+    try:
+        with db() as conn:
+            cur = conn.execute(
+                """INSERT INTO jobs(token,original_name,local_path,normalized_pdf_path,drive_file_id,drive_status,drive_web_url,drive_name,
+                page_count,requested_pages,copies,color_mode,paper_size,duplex,orientation,page_range,printer_name,amount,payment_status,status,submitted_at,approved_at,job_type,staff_name,staff_id,customer_name,cache_created_at,drive_error)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (token, original, "", str(cache_path), None, "Queued", None, drive_name, total_pages, requested, copies, color_mode, paper_size, duplex, orientation, page_range.strip(), printer_name, (0.0 if is_staff else amount), ("Staff - auto print" if is_staff else "Not paid"), ("STAFF_AUTO_PRINT" if is_staff else "WAITING_APPROVAL"), now, (now if is_staff else None), job_type, staff_name or None, staff_id or None, customer_name or None, now, None),
+            )
+            job_id = cur.lastrowid
+    except Exception:
+        _delete_cache_file(str(cache_path))
+        raise
+
+    _start_background_upload(job_id)
+    if is_staff:
+        _start_background_print(job_id)
+    return RedirectResponse(f"/status/{token}", status_code=303)
+
+
+@app.get("/status/{token}", response_class=HTMLResponse)
+def job_status(request: Request, token: str):
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE token=?", (token,)).fetchone()
+    if not job:
+        raise HTTPException(404, "Print job not found")
+    cfg = settings()
+    manual_qr = cfg.get("upi_qr_enabled") == "1" and bool(cfg.get("upi_qr_b64"))
+    return render("status.html", request=request, public_view=True, job=job, payment_available=customer_payment_available(), manual_qr=manual_qr)
+
+
+@app.get("/job/{token}/preview")
