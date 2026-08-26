@@ -1,0 +1,292 @@
+            expiry = None
+    creds = Credentials(
+        token=access_token or None,
+        refresh_token=refresh_token,
+        token_uri=client.get("token_uri") or "https://oauth2.googleapis.com/token",
+        client_id=client["client_id"],
+        client_secret=client["client_secret"],
+        scopes=DRIVE_SCOPES,
+        expiry=expiry,
+    )
+    # Reuse a still-valid access token. The old build refreshed on every Drive call,
+    # which added avoidable internet latency to uploads, previews and printing.
+    if not creds.valid:
+        try:
+            creds.refresh(GoogleAuthRequest())
+            updates = {"google_oauth_access_token_enc": encrypt_secret(creds.token or "")}
+            if creds.expiry:
+                updates["google_oauth_token_expiry"] = creds.expiry.isoformat()
+            save_settings(updates)
+        except Exception as e:
+            raise RuntimeError(f"Google login refresh failed: {str(e)[:220]}")
+    return build("drive", "v3", credentials=creds, cache_discovery=False)
+
+
+def _drive_enable_url(project_id: str = "") -> str:
+    base = "https://console.cloud.google.com/apis/library/drive.googleapis.com"
+    return base + (f"?project={project_id}" if project_id else "")
+
+
+def _drive_error_details(exc: Exception) -> tuple[str, str, str]:
+    """Return (message, code, action_url) with human-friendly Google diagnostics."""
+    text = str(exc)
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    content = getattr(exc, "content", b"")
+    if isinstance(content, bytes):
+        try:
+            text += " " + content.decode("utf-8", errors="ignore")
+        except Exception:
+            pass
+    low = text.lower()
+    cfg = settings()
+    project_id = cfg.get("google_oauth_project_id", "").strip()
+    if status == 403 and (
+        "has not been used in project" in low
+        or "drive.googleapis.com" in low and ("disabled" in low or "not been used" in low)
+        or "accessnotconfigured" in low
+        or "service_disabled" in low
+    ):
+        m = re.search(r"project\s+(\d+)", text, flags=re.I)
+        project_hint = m.group(1) if m else project_id
+        msg = "Google Drive API is disabled for the OAuth project. Enable Google Drive API in that same Google Cloud project, wait about 1 minute, then click Recheck Drive."
+        if project_hint:
+            msg += f" Project: {project_hint}."
+        return msg, "drive_api_disabled", _drive_enable_url(project_id or project_hint)
+    if status == 403:
+        return "Google connected, but this account does not have permission to use the configured Drive folder. Confirm the folder is owned/shared with the same signed-in Google account.", "drive_permission_denied", ""
+    if status == 404:
+        return "The configured Google Drive folder was not found. Check the folder ID and the signed-in Google account.", "drive_folder_not_found", ""
+    return f"Drive connection failed: {str(exc)[:240]}", "drive_error", ""
+
+
+def drive_quick_status() -> dict:
+    """No network call. Used for fast LAN page rendering."""
+    cfg = settings()
+    folder_id = cfg.get("drive_folder_id", "").strip()
+    oauth_ready = google_oauth_ready()
+    connected = google_oauth_connected()
+    with _CACHE_LOCK:
+        cached = _DRIVE_CACHE.get("value")
+    if cached is not None:
+        return dict(cached)
+    if not oauth_ready:
+        return {"ok": False, "folder_id": folder_id, "oauth_ready": False, "connected": False, "email": "", "message": "Load Google Desktop OAuth JSON first.", "code": "oauth_not_ready", "action_url": "", "checked": False}
+    if not connected:
+        return {"ok": False, "folder_id": folder_id, "oauth_ready": True, "connected": False, "email": cfg.get("google_oauth_email", ""), "message": "OAuth client is loaded. Click Connect Google Drive.", "code": "drive_not_connected", "action_url": "", "checked": False}
+    if not folder_id:
+        return {"ok": False, "folder_id": "", "oauth_ready": True, "connected": True, "email": cfg.get("google_oauth_email", ""), "message": "Drive folder ID is missing.", "code": "drive_folder_missing", "action_url": "", "checked": False}
+    return {"ok": True, "folder_id": folder_id, "oauth_ready": True, "connected": True, "email": cfg.get("google_oauth_email", ""), "message": "Drive configured. Live verification runs separately.", "code": "drive_configured", "action_url": "", "checked": False}
+
+
+def drive_status(force: bool = False) -> dict:
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _DRIVE_CACHE.get("value")
+        cached_at = _DRIVE_CACHE.get("at", 0.0)
+        if not force and cached is not None and now - cached_at < DRIVE_CACHE_TTL:
+            return dict(cached)
+    cfg = settings()
+    folder_id = cfg.get("drive_folder_id", "").strip()
+    result = {
+        "ok": False,
+        "folder_id": folder_id,
+        "oauth_ready": google_oauth_ready(),
+        "connected": google_oauth_connected(),
+        "email": cfg.get("google_oauth_email", ""),
+        "message": "",
+        "code": "",
+        "action_url": "",
+        "checked": True,
+    }
+    if not result["oauth_ready"]:
+        result.update(message="Load Google Desktop OAuth JSON, then connect Google Drive.", code="oauth_not_ready")
+    elif not result["connected"]:
+        result.update(message="OAuth client is ready. Click Connect Google Drive on the host PC.", code="drive_not_connected")
+    elif not folder_id:
+        result.update(message="Drive folder ID is missing.", code="drive_folder_missing")
+    else:
+        try:
+            svc = drive_service()
+            meta = svc.files().get(fileId=folder_id, fields="id,name,mimeType,capabilities(canAddChildren)").execute()
+            if meta.get("mimeType") != DRIVE_FOLDER_MIME:
+                result.update(message="Configured Drive ID is not a folder.", code="drive_not_folder")
+            elif not meta.get("capabilities", {}).get("canAddChildren", False):
+                result.update(message="Connected Google account cannot upload to this folder.", code="drive_read_only")
+            else:
+                result.update(ok=True, message=f"Connected to Drive folder: {meta.get('name','Printer')}", code="ok")
+        except Exception as e:
+            msg, code, action_url = _drive_error_details(e)
+            result.update(message=msg, code=code, action_url=action_url)
+    with _CACHE_LOCK:
+        _DRIVE_CACHE.update(value=dict(result), at=now)
+    return result
+
+
+def upload_pdf_to_drive(data: bytes, name: str) -> tuple[str, str, str]:
+    cfg = settings()
+    folder_id = cfg.get("drive_folder_id", "").strip()
+    if not folder_id:
+        raise RuntimeError("Google Drive folder ID is not configured")
+    from googleapiclient.http import MediaIoBaseUpload
+    svc = drive_service()
+    metadata = {"name": name, "parents": [folder_id]}
+    media = MediaIoBaseUpload(io.BytesIO(data), mimetype="application/pdf", resumable=False)
+    created = svc.files().create(body=metadata, media_body=media, fields="id,name,webViewLink").execute()
+    return created["id"], created.get("name", name), created.get("webViewLink", "")
+
+
+def upload_pdf_file_to_drive(path: Path, name: str) -> tuple[str, str, str]:
+    cfg = settings()
+    folder_id = cfg.get("drive_folder_id", "").strip()
+    if not folder_id:
+        raise RuntimeError("Google Drive folder ID is not configured")
+    from googleapiclient.http import MediaFileUpload
+    svc = drive_service()
+    metadata = {"name": name, "parents": [folder_id]}
+    media = MediaFileUpload(str(path), mimetype="application/pdf", resumable=False)
+    created = svc.files().create(body=metadata, media_body=media, fields="id,name,webViewLink").execute()
+    return created["id"], created.get("name", name), created.get("webViewLink", "")
+
+
+def upload_job_to_drive(job_id: int) -> tuple[bool, str]:
+    """Upload the local cache copy in a worker so LAN submit/print never waits on Drive."""
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job:
+            return False, "Job not found"
+        if job["drive_file_id"] and job["drive_status"] == "Uploaded":
+            cleanup_job_cache_if_safe(job_id)
+            return True, "Already uploaded"
+        cache_path = _safe_job_cache_path(job["normalized_pdf_path"])
+        if not cache_path or not cache_path.exists():
+            conn.execute("UPDATE jobs SET drive_status='Failed', drive_error=? WHERE id=?", ("Local cache missing before Drive upload", job_id))
+            return False, "Local cache missing"
+        conn.execute("UPDATE jobs SET drive_status='Uploading', drive_error=NULL WHERE id=?", (job_id,))
+        drive_name = job["drive_name"] or f"{job['token']}.pdf"
+    last_error = ""
+    for attempt, delay in enumerate((0, 2, 5, 12), start=1):
+        if delay:
+            time.sleep(delay)
+        try:
+            drive_id, drive_saved_name, drive_url = upload_pdf_file_to_drive(cache_path, drive_name)
+            with db() as conn:
+                conn.execute(
+                    "UPDATE jobs SET drive_file_id=?,drive_status='Uploaded',drive_web_url=?,drive_name=?,drive_error=NULL WHERE id=?",
+                    (drive_id, drive_url, drive_saved_name, job_id),
+                )
+            clear_drive_cache()
+            cleanup_job_cache_if_safe(job_id)
+            cleanup_stale_cache()
+            return True, "Uploaded to Google Drive"
+        except Exception as e:
+            clear_drive_cache()
+            msg, _, _ = _drive_error_details(e)
+            last_error = msg[:500]
+            with db() as conn:
+                conn.execute("UPDATE jobs SET drive_status=?,drive_error=? WHERE id=?", (f"Retry {attempt}/4" if attempt < 4 else "Failed", last_error, job_id))
+    return False, last_error or "Drive upload failed"
+
+
+def download_drive_bytes(file_id: str) -> bytes:
+    from googleapiclient.http import MediaIoBaseDownload
+    svc = drive_service()
+    request = svc.files().get_media(fileId=file_id)
+    out = io.BytesIO()
+    downloader = MediaIoBaseDownload(out, request, chunksize=4 * 1024 * 1024)
+    done = False
+    while not done:
+        _, done = downloader.next_chunk()
+    return out.getvalue()
+
+
+def delete_drive_file(file_id: str) -> None:
+    try:
+        drive_service().files().delete(fileId=file_id).execute()
+    except Exception:
+        pass
+
+
+def _run_sumatra_path(pdf_path: Path, printer: str, color_mode: str, paper_size: str, duplex: str, copies: int) -> tuple[bool, str]:
+    if platform.system() != "Windows":
+        return False, "Real printing requires the Windows host PC."
+    exe = sumatra_path()
+    if not exe:
+        return False, "SumatraPDF print engine is not installed. Run start_windows.bat as Administrator so the launcher can install/check it."
+    if not printer:
+        return False, "Administrator has not selected a printer"
+    try:
+        opts = [
+            "color" if color_mode == "color" else "monochrome",
+            "duplexlong" if duplex == "duplex" else "simplex",
+            f"paper={paper_size}", "fit", "collate", "ignore-pdf-print-settings", f"{copies}x",
+        ]
+        cmd = [str(exe), "-silent", "-print-to", printer, "-print-settings", ",".join(opts), str(pdf_path)]
+        cp = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        if cp.returncode == 0:
+            return True, "Sent successfully to Windows print spooler"
+        if cp.returncode == 4:
+            clear_printer_cache()
+        meanings = {2: "Could not open PDF", 3: "PDF printing is blocked", 4: "Printer does not exist", 5: "Printer driver/device failed", 6: "Printing disabled by policy"}
+        detail = meanings.get(cp.returncode, (cp.stderr or cp.stdout or "Unknown print error").strip())
+        return False, f"Sumatra exit {cp.returncode}: {detail}"
+    except subprocess.TimeoutExpired:
+        return False, "Print command timed out after 120 seconds"
+    except Exception as e:
+        return False, str(e)[:500]
+
+
+def _run_sumatra(pdf_bytes: bytes, printer: str, color_mode: str, paper_size: str, duplex: str, copies: int) -> tuple[bool, str]:
+    tmp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(prefix="ntprint_", suffix=".pdf", delete=False, dir=str(CACHE_DIR)) as tmp:
+            tmp.write(pdf_bytes)
+            tmp.flush()
+            tmp_name = tmp.name
+        return _run_sumatra_path(Path(tmp_name), printer, color_mode, paper_size, duplex, copies)
+    finally:
+        if tmp_name:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except Exception:
+                pass
+
+
+def print_job_by_id(job_id: int) -> tuple[bool, str]:
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job:
+            return False, "Print job not found"
+        if job["status"] == "PRINTED":
+            cleanup_job_cache_if_safe(job_id)
+            return True, "Already printed"
+        conn.execute("UPDATE jobs SET status='PRINTING', error=NULL WHERE id=?", (job_id,))
+    source_kind = "cache"
+    try:
+        cache_path = _safe_job_cache_path(job["normalized_pdf_path"])
+        cache_ready = bool(cache_path and cache_path.is_file())
+        backend = os.getenv("PRINT_BACKEND", "sumatra").lower()
+        # Fastest common path: full PDF + automatic orientation prints straight from
+        # the cache file. No Drive download, no second temporary PDF and no PowerShell.
+        if cache_ready and not (job["page_range"] or "").strip() and (job["orientation"] or "auto") == "auto" and backend != "mock":
+            ok, message = _run_sumatra_path(cache_path, job["printer_name"], job["color_mode"], job["paper_size"], job["duplex"], job["copies"])
+            if ok:
+                message += " (source: direct local cache)"
+        else:
+            source = _read_job_cache(job) if cache_ready else None
+            if source is None:
+                source_kind = "drive"
+                if not job["drive_file_id"]:
+                    raise RuntimeError("Document cache is unavailable and Google Drive upload is still pending")
+                source = download_drive_bytes(job["drive_file_id"])
+            ready = prepare_print_pdf_bytes(source, job["page_range"] or "", job["orientation"])
+            source = b""
+            if backend == "mock":
+                ok, message = True, f"TEST MODE: print validated from {source_kind}"
+            else:
+                ok, message = _run_sumatra(ready, job["printer_name"], job["color_mode"], job["paper_size"], job["duplex"], job["copies"])
+                if ok:
+                    message += f" (source: {source_kind})"
+    except Exception as e:
+        ok, message = False, f"Print error: {str(e)[:400]}"
+    with db() as conn:
+        if ok:
