@@ -1,0 +1,323 @@
+        if job["status"] == "PRINTED": return RedirectResponse(return_to if return_to in {"/admin", "/admin/approvals"} else "/admin", status_code=303)
+        conn.execute("UPDATE jobs SET approved_at=?, payment_status=?, error=NULL WHERE id=?", (utcnow(), payment_method, job_id))
+    _start_background_print(job_id)
+    target = return_to if return_to in {"/admin", "/admin/approvals"} else "/admin"
+    return RedirectResponse(target, status_code=303)
+
+
+@app.post("/admin/job/{job_id}/retry")
+def retry_job(request: Request, job_id: int):
+    guard = guard_user(request)
+    if guard: return guard
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+        if not job: raise HTTPException(404)
+        if job["status"] == "PRINTED": return RedirectResponse("/admin", status_code=303)
+    _start_background_print(job_id)
+    return RedirectResponse("/admin", status_code=303)
+
+
+@app.post("/admin/job/{job_id}/reject")
+def reject_job(request: Request, job_id: int, return_to: str = Form("/admin")):
+    guard = guard_user(request)
+    if guard: return guard
+    with db() as conn:
+        conn.execute("UPDATE jobs SET status='REJECTED', error='Rejected by host' WHERE id=? AND status!='PRINTED'", (job_id,))
+    cleanup_job_cache_if_safe(job_id)
+    target = return_to if return_to in {"/admin", "/admin/approvals"} else "/admin"
+    return RedirectResponse(target, status_code=303)
+
+
+@app.post("/admin/job/{job_id}/delete-drive")
+def delete_job_drive(request: Request, job_id: int):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    with db() as conn:
+        job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+    if job and job["drive_file_id"]:
+        delete_drive_file(job["drive_file_id"])
+        with db() as conn:
+            conn.execute("UPDATE jobs SET drive_file_id=NULL, drive_status='Deleted from Drive', drive_web_url=NULL WHERE id=?", (job_id,))
+    return RedirectResponse("/admin", status_code=303)
+
+
+@app.get("/admin/branding", response_class=HTMLResponse)
+def admin_branding_get(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    return render("branding.html", request=request, lan_url=auto_lan_url(request))
+
+
+@app.post("/admin/branding")
+async def admin_branding_post(
+    request: Request,
+    shop_name: str = Form(...),
+    brand_tagline: str = Form(""),
+    brand_animation: Optional[str] = Form(None),
+    remove_logo: Optional[str] = Form(None),
+    remove_background: Optional[str] = Form(None),
+    logo: Optional[UploadFile] = File(None),
+    background: Optional[UploadFile] = File(None),
+):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    updates: dict[str, object] = {
+        "shop_name": shop_name.strip()[:80] or "NextToppers Print",
+        "brand_tagline": brand_tagline.strip()[:140],
+        "brand_animation": "1" if brand_animation else "0",
+    }
+    if remove_logo:
+        updates.update({"brand_logo_b64": "", "brand_logo_mime": "image/png"})
+    elif logo and logo.filename:
+        raw = await logo.read(6 * 1024 * 1024 + 1)
+        await logo.close()
+        try:
+            encoded, mime = _optimized_brand_image(raw, "logo")
+        except Exception as e:
+            raise HTTPException(400, f"Invalid logo: {str(e)[:180]}")
+        updates.update({"brand_logo_b64": encoded, "brand_logo_mime": mime})
+    if remove_background:
+        updates.update({"brand_bg_b64": "", "brand_bg_mime": "image/jpeg"})
+    elif background and background.filename:
+        raw = await background.read(6 * 1024 * 1024 + 1)
+        await background.close()
+        try:
+            encoded, mime = _optimized_brand_image(raw, "background")
+        except Exception as e:
+            raise HTTPException(400, f"Invalid background: {str(e)[:180]}")
+        updates.update({"brand_bg_b64": encoded, "brand_bg_mime": mime})
+    save_settings(updates)
+    return RedirectResponse("/admin/branding?saved=1", status_code=303)
+
+
+@app.get("/admin/settings", response_class=HTMLResponse)
+def admin_settings_get(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    return render(
+        "settings.html",
+        request=request,
+        printers=[],
+        lan_url=auto_lan_url(request),
+        staff_url=staff_print_url(request),
+        drive=drive_quick_status(),
+        backend=os.getenv("PRINT_BACKEND", "sumatra"),
+        sumatra=str(sumatra_path() or "Not installed"),
+    )
+
+
+@app.post("/admin/settings")
+def admin_settings_post(request: Request, shop_name: str = Form(...), bw_a4_rate: float = Form(...), color_a4_rate: float = Form(...), bw_a3_rate: float = Form(...), color_a3_rate: float = Form(...), default_printer: str = Form(...), public_base_url: str = Form(""), drive_folder_id: str = Form(""), staff_auto_print: Optional[str] = Form(None)):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    installed = list_printers()
+    if default_printer not in installed:
+        installed = list_printers(force=True)
+    if default_printer not in installed:
+        raise HTTPException(400, "Select a printer that is currently installed in Windows")
+    current_staff = settings().get("staff_auto_print", "0")
+    save_settings({"shop_name": shop_name.strip()[:80], "bw_a4_rate": max(0,bw_a4_rate), "color_a4_rate": max(0,color_a4_rate), "bw_a3_rate": max(0,bw_a3_rate), "color_a3_rate": max(0,color_a3_rate), "default_printer": default_printer, "public_base_url": public_base_url.strip(), "drive_folder_id": drive_folder_id.strip(), "drive_required": "1", "staff_auto_print": current_staff})
+    return RedirectResponse("/admin/settings?saved=1", status_code=303)
+
+
+@app.post("/admin/drive/oauth/client")
+async def admin_drive_oauth_client(request: Request, oauth_json: UploadFile = File(...)):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    raw = await oauth_json.read(1024 * 1024 + 1)
+    await oauth_json.close()
+    if len(raw) > 1024 * 1024:
+        raise HTTPException(413, "OAuth JSON is too large")
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        block = obj.get("installed") or obj.get("web")
+        if not isinstance(block, dict):
+            raise ValueError("Google OAuth JSON must contain installed or web credentials")
+        client_id = str(block.get("client_id", "")).strip()
+        client_secret = str(block.get("client_secret", "")).strip()
+        project_id = str(block.get("project_id", obj.get("project_id", "")) or "").strip()
+        if not client_id or not client_secret:
+            raise ValueError("OAuth client_id/client_secret missing")
+        save_settings({
+            "google_oauth_client_id": client_id,
+            "google_oauth_project_id": project_id,
+            "google_oauth_client_secret_enc": encrypt_secret(client_secret),
+            "google_oauth_auth_uri": str(block.get("auth_uri") or "https://accounts.google.com/o/oauth2/auth"),
+            "google_oauth_token_uri": str(block.get("token_uri") or "https://oauth2.googleapis.com/token"),
+            "google_oauth_refresh_token_enc": "",
+            "google_oauth_access_token_enc": "",
+            "google_oauth_token_expiry": "",
+            "google_oauth_email": "",
+        })
+    except Exception as e:
+        raise HTTPException(400, f"Invalid Google OAuth JSON: {str(e)[:220]}")
+    return RedirectResponse("/admin/settings?oauth_client=ok", status_code=303)
+
+
+@app.get("/admin/drive/connect")
+def admin_drive_connect(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    if not google_oauth_ready():
+        return RedirectResponse("/admin/settings?drive_error=Upload+Google+Desktop+OAuth+JSON+first", status_code=303)
+
+    from google_auth_oauthlib.flow import Flow
+    redirect_uri = f"http://127.0.0.1:{os.getenv('APP_PORT','8765')}/admin/drive/oauth/callback"
+    flow = Flow.from_client_config(
+        google_oauth_config(),
+        scopes=DRIVE_SCOPES,
+        redirect_uri=redirect_uri,
+        autogenerate_code_verifier=True,
+    )
+    authorization_url, state = flow.authorization_url(
+        access_type="offline",
+        include_granted_scopes="true",
+        prompt="consent",
+    )
+    code_verifier = flow.code_verifier or ""
+    if not state or not code_verifier:
+        return RedirectResponse(
+            "/admin/settings?drive_error=" + requests.utils.quote("Could not create Google OAuth PKCE request. Please retry."),
+            status_code=303,
+        )
+
+    return_base_url = str(request.base_url).rstrip("/")
+    with db() as conn:
+        conn.execute("DELETE FROM oauth_pending")
+        conn.execute(
+            "INSERT INTO oauth_pending(state,code_verifier,return_base_url,created_at) VALUES(?,?,?,?)",
+            (state, code_verifier, return_base_url, utcnow()),
+        )
+    return RedirectResponse(authorization_url, status_code=303)
+
+
+def _oauth_return_url(base_url: str, params: str) -> str:
+    base = (base_url or "").strip().rstrip("/")
+    if not base:
+        base = auto_lan_url().rstrip("/")
+    return f"{base}/admin/settings?{params}"
+
+
+@app.get("/admin/drive/oauth/callback")
+def admin_drive_oauth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    pending = None
+    if state:
+        with db() as conn:
+            pending = conn.execute(
+                "SELECT state,code_verifier,return_base_url,created_at FROM oauth_pending WHERE state=?",
+                (state,),
+            ).fetchone()
+
+    return_base_url = pending["return_base_url"] if pending else auto_lan_url()
+
+    if error:
+        if state:
+            with db() as conn:
+                conn.execute("DELETE FROM oauth_pending WHERE state=?", (state,))
+        return RedirectResponse(
+            _oauth_return_url(return_base_url, "drive_error=" + requests.utils.quote(error)),
+            status_code=303,
+        )
+
+    if not code or not state or not pending:
+        return RedirectResponse(
+            _oauth_return_url(
+                return_base_url,
+                "drive_error=" + requests.utils.quote(
+                    "Invalid or expired Google OAuth state. Click Connect Google Drive once again; do not reuse an old Google login tab."
+                ),
+            ),
+            status_code=303,
+        )
+
+    code_verifier = pending["code_verifier"]
+    if not code_verifier:
+        with db() as conn:
+            conn.execute("DELETE FROM oauth_pending WHERE state=?", (state,))
+        return RedirectResponse(
+            _oauth_return_url(
+                return_base_url,
+                "drive_error=" + requests.utils.quote(
+                    "OAuth PKCE verifier was missing. Start Connect Google Drive again from Admin Settings."
+                ),
+            ),
+            status_code=303,
+        )
+
+    from google_auth_oauthlib.flow import Flow
+    redirect_uri = f"http://127.0.0.1:{os.getenv('APP_PORT','8765')}/admin/drive/oauth/callback"
+    flow = Flow.from_client_config(
+        google_oauth_config(),
+        scopes=DRIVE_SCOPES,
+        state=state,
+        redirect_uri=redirect_uri,
+        code_verifier=code_verifier,
+    )
+
+    with db() as conn:
+        conn.execute("DELETE FROM oauth_pending WHERE state=?", (state,))
+
+    try:
+        flow.fetch_token(code=code)
+        creds = flow.credentials
+        if not creds.refresh_token:
+            raise RuntimeError("Google did not return an offline refresh token. Disconnect and connect again with consent.")
+        email = ""
+        try:
+            from googleapiclient.discovery import build
+            svc = build("drive", "v3", credentials=creds, cache_discovery=False)
+            about = svc.about().get(fields="user(emailAddress,displayName)").execute()
+            email = about.get("user", {}).get("emailAddress", "")
+        except Exception:
+            pass
+        save_settings({
+            "google_oauth_refresh_token_enc": encrypt_secret(creds.refresh_token),
+            "google_oauth_access_token_enc": encrypt_secret(creds.token or ""),
+            "google_oauth_token_expiry": creds.expiry.isoformat() if creds.expiry else "",
+            "google_oauth_email": email,
+        })
+    except Exception as e:
+        return RedirectResponse(
+            _oauth_return_url(return_base_url, "drive_error=" + requests.utils.quote(str(e)[:220])),
+            status_code=303,
+        )
+
+    return RedirectResponse(
+        _oauth_return_url(return_base_url, "drive_connected=1"),
+        status_code=303,
+    )
+
+
+@app.post("/admin/drive/disconnect")
+def admin_drive_disconnect(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    save_settings({"google_oauth_refresh_token_enc": "", "google_oauth_access_token_enc": "", "google_oauth_token_expiry": "", "google_oauth_email": ""})
+    return RedirectResponse("/admin/settings?drive_disconnected=1", status_code=303)
+
+
+@app.post("/admin/printer/test")
+def admin_test_printer(request: Request, printer_name: str = Form(...)):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    clear_printer_cache()
+    ok, msg = test_print(printer_name)
+    return RedirectResponse("/admin/settings?print_test=" + ("ok" if ok else "fail") + "&msg=" + requests.utils.quote(msg), status_code=303)
+
+
+@app.get("/admin/users", response_class=HTMLResponse)
+def users_page(request: Request):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    with db() as conn:
+        users = conn.execute("SELECT id,username,display_name,role,active,created_at FROM users ORDER BY id").fetchall()
+    return render("users.html", request=request, users=users)
+
+
+@app.post("/admin/users/create")
+def users_create(request: Request, username: str = Form(...), display_name: str = Form(...), role: str = Form("operator"), password: str = Form(...)):
+    guard = guard_user(request, admin_only=True)
+    if guard: return guard
+    username = username.strip()
+    if not username or role not in {"admin","operator"}: raise HTTPException(400)
+    try:
